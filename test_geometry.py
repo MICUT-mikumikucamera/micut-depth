@@ -197,4 +197,34 @@ assert not ok_v[85, 75] and ok_v[85, 65], "바닥 아래 점은 무효"
 assert why["nonfinite"] == 2 and why["below_floor"] == 100 and why["edge"] > 0, why
 ok_nofloor, why2 = depth_validity(dv)                # 바닥을 못 찾으면 바닥 아래 판정은 생략
 assert ok_nofloor[85, 75] and "below_floor" not in why2
+# 카메라·배율 근거: EXIF 초점 / 가정 초점(--focal35) / 둘 다 없으면 중단, 보정 근거와 카메라 높이 상식 검사
+from pipeline import intrinsics_from_exif, camera_source, scale_evidence
+
+
+class FakeExif(dict):  # PIL Exif 흉내: get(태그), get_ifd(0x8769) → EXIF 하위 태그
+    def __init__(self, base, sub):
+        super().__init__(base)
+        self.sub = sub
+
+    def get_ifd(self, _):
+        return self.sub
+
+
+ex_ok, ex_none = FakeExif({0x0112: 6}, {0xA405: 24}), FakeExif({}, {})
+assert abs(intrinsics_from_exif(ex_ok, 4284, 5712)["fx"] - 24 / 36 * 5712) < 1e-9
+assert intrinsics_from_exif(ex_none, 400, 300, fallback_f35=36)["fx"] == 400
+try:
+    intrinsics_from_exif(ex_none, 400, 300)
+    raise AssertionError("초점 정보 없으면 중단해야 함")
+except SystemExit:
+    pass
+cs = camera_source(ex_ok, {"focal_35mm": 24.0}, (4284, 5712), 0.5)
+assert cs["intrinsics"] == "exif_35mm" and not cs["assumed"] and cs["rotation_cw_deg"] == 90 and cs["resized_to"] == [2142, 2856]
+cs2 = camera_source(ex_none, {"focal_35mm": 35.0}, (447, 447), 1.0)
+assert cs2["intrinsics"] == "assumed_35mm" and cs2["assumed"] and cs2["exif_orientation"] == 1 and not cs2["mirrored"]
+se = scale_evidence({"ref": "table = 0.80", "before_m": 0.84, "depth_scale": 0.952}, {"camera_height_m": 2.4})
+assert se["calibrated"] and se["reference"]["label"] == "table" and abs(se["reference"]["relative_error"] - 0.05) < 1e-9
+assert se["sanity"]["ok"] is False, "카메라 높이 2.4m는 손에 든 폰 범위 밖"
+se0 = scale_evidence(None, None)
+assert not se0["calibrated"] and se0["reference"] is None and se0["sanity"] is None and se0["method"] == "metric_model"
 print("geometry OK", round(d, 4), round(ratio, 3))
