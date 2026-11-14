@@ -368,6 +368,26 @@ def infer_hidden_seats(surfaces, depth, K, R, t, label_map):
     return out
 
 
+# 깊이 신뢰 영역 (회의 제안 depth_validity)
+EDGE_REL = 0.05       # 이웃 픽셀과 깊이 차가 거리의 5% 넘으면 경계에서 튀는 점(앞뒤 물체 사이에 떠 있는 깊이)
+BELOW_FLOOR_M = 0.05  # 바닥보다 이만큼 넘게 아래면 불가능한 깊이 (반사면이 비친 장면을 잡은 경우가 대표적)
+
+
+def depth_validity(depth, pw=None):
+    """깊이 (H,W) [+ 월드 점 (H,W,3)] → 신뢰 가능 여부 (H,W bool), 이유별 무효 픽셀 수(겹칠 수 있음).
+    ponytail: 광택면 자체는 깊이만으로 못 잡음(금색 받침처럼 바닥 위에 그럴듯하게 나오면 통과). 반사 검출 모델이 생기면 이유 추가"""
+    nonfinite = ~np.isfinite(depth) | (depth <= 0)
+    d = np.where(nonfinite, np.nan, depth)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        gy, gx = np.gradient(d)
+        edge = np.nan_to_num(np.maximum(np.abs(gx), np.abs(gy)) / d, nan=0.0) > EDGE_REL
+    reasons = {"nonfinite": nonfinite, "edge": edge & ~nonfinite}
+    if pw is not None:
+        reasons["below_floor"] = (pw[..., 1] < -BELOW_FLOOR_M) & ~nonfinite
+    valid = ~np.any(list(reasons.values()), axis=0)
+    return valid, {k: int(v.sum()) for k, v in reasons.items()}
+
+
 # ---------- 모델 ----------
 
 def detect_and_segment(img, labels):
@@ -637,6 +657,15 @@ def main():
         inferred = infer_hidden_seats(surfaces, depth, K, Rm, tv, label_map)
     Image.fromarray(cand).save(out_dir / "candidates.png")
 
+    valid, invalid_px = depth_validity(depth, pw if plane is not None else None)
+    Image.fromarray(valid.astype(np.uint8) * 255).save(out_dir / "depth_validity.png")
+    validity = {"file": "depth_validity.png", "valid_value": 255, "invalid_value": 0,
+                "valid_ratio": round(float(valid.mean()), 4), "invalid_reasons_px": invalid_px,
+                "rules": {"nonfinite": "깊이 값 없음·0 이하",
+                          "edge": f"이웃 픽셀과 깊이 차 > 거리의 {EDGE_REL:.0%} (물체 경계에서 튀는 점)",
+                          "below_floor": f"바닥보다 {BELOW_FLOOR_M}m 넘게 아래 (반사 등, 바닥 없으면 생략)"},
+                "note": "유효(255)여도 광택면 깊이는 틀릴 수 있음. 이유별 픽셀 수는 겹칠 수 있음"}
+
     np.save(out_dir / "depth.npy", depth)
     Image.fromarray(np.clip(depth * 1000, 0, 65535).astype(np.uint16)).save(out_dir / "depth_mm.png")
     Image.fromarray(label_map).save(out_dir / "masks.png")
@@ -655,7 +684,7 @@ def main():
     info = {
         "image": {"file": Path(args.image).name, "width": w, "height": h,
                   "original_size": [round(w / s), round(h / s)], "scale": round(s, 6)},
-        "schema_version": "geometry.v4",
+        "schema_version": "geometry.v5",
         "camera": {k: round(v, 3) for k, v in K.items()},
         "camera_source": camera_source(exif, K_full, full_size, s),
         "scale_evidence": scale_evidence(calib, plane),
@@ -668,6 +697,7 @@ def main():
                   "model": DEPTH_MODEL, "unit": "m", "min": round(float(depth.min()), 3),
                   "max": round(float(depth.max()), 3),
                   "files": {"depth.npy": "float32 m", "depth_mm.png": "uint16 mm (값 / 1000 = m)"}},
+        "depth_validity": validity,
         "ground_plane": plane,
         "world_frame": "단위 m, 바닥 Y=0, X 오른쪽, Y 위, Z 카메라 앞쪽 (Unity식). 원점 = 카메라 바로 아래 바닥" if plane else None,
         "mask_png": "masks.png 픽셀값 = objects[].id, 0 = 미분류",
