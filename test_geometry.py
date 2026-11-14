@@ -80,4 +80,34 @@ assert (pw[pix[:, 1], pix[:, 0], 1] == pts[:, 1]).all()
 
 # 좌표계 손잡이: 지금 floor_frame은 왼손 좌표계
 assert coordinate_contract({"cam_to_world": {"R": R.tolist()}}, 8, 8)["handedness"] == "left"
+# 면(⑤): 카메라를 향한 수직 벽 x -1~1, y 0.1~1.5, z=2 → 법선은 카메라 쪽(-Z), 경계는 보이는 범위
+from pipeline import fit_surface, build_surfaces
+cam = np.array([0.0, 1.5, 0.0])
+wall = np.c_[rng.uniform(-1, 1, 5000), rng.uniform(0.1, 1.5, 5000), 2 + rng.normal(0, 0.003, 5000)]
+ws = fit_surface(wall, cam)
+assert np.allclose(ws["normal_world"], [0, 0, -1], atol=0.02), ws["normal_world"]
+assert abs(ws["size_m"][0] - 2.0) < 0.15 and abs(ws["size_m"][1] - 1.4) < 0.1, ws["size_m"]
+bw = np.array(ws["boundary_world"])
+assert bw.shape == (4, 3) and np.allclose(bw[:, 2], 2, atol=0.02) and abs(bw[:, 1].min() - 0.1) < 0.05, bw
+assert ws["tilt_from_vertical_deg"] < 2
+
+# 벤치: 위쪽 절반 = 등받이(z=2 수직, y 0.51~1.0), 아래쪽 절반 = 좌판(y 0.45, z 1.51~2.0)
+r, c = np.mgrid[0:100, 0:100]
+bench = np.stack([c * 0.01 - 0.5,
+                  np.where(r < 50, 1.0 - r * 0.01, 0.45),
+                  np.where(r < 50, 2.0, 2.0 - (r - 50) * 0.01)], -1)
+lab = np.full((100, 100), 4, np.uint8)
+cand_b = np.where(r >= 55, 2, 0).astype(np.uint8)
+seats_b = [{"id": 2, "height_m": 0.45, "object_id": 4}]
+surf = {s["id"]: s for s in build_surfaces(bench, lab, [{"id": 4, "label": "sofa"}], seats_b, cand_b, cam)}
+assert set(surf) == {"backrest_4", "seat_2"}, list(surf)
+assert surf["backrest_4"]["seat_ids"] == [2] and "lean" in surf["backrest_4"]["use"]
+assert np.allclose(surf["backrest_4"]["normal_world"], [0, 0, -1], atol=0.05), surf["backrest_4"]
+assert np.allclose(surf["seat_2"]["normal_world"], [0, 1, 0], atol=0.02), surf["seat_2"]["normal_world"]
+assert min(np.array(surf["backrest_4"]["boundary_world"])[:, 1]) > 0.45  # 등받이는 좌판 위에서만
+# 좌판뿐인 테이블은 등받이 없음
+flat = bench.copy(); flat[..., 1] = 0.75; flat[..., 2] = 2.0 - r * 0.01
+t_only = build_surfaces(flat, lab, [{"id": 4, "label": "table"}],
+                        [{"id": 2, "height_m": 0.75, "object_id": 4}], np.full((100, 100), 2, np.uint8), cam)
+assert [s["kind"] for s in t_only] == ["seat"], t_only
 print("geometry OK", round(d, 4), round(ratio, 3))

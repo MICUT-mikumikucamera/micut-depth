@@ -81,13 +81,19 @@ SMOOTH_PX = 11               # 면 기울기 계산 전 평균 범위(px, 768x10
 BACKGROUND_LABELS = {"wall", "floor"}  # 좌석 후보는 이것 말고 탐지된 사물 위에서만 인정 (벽 아래쪽 깊이 휨 오탐 방지)
 
 
-def surface_candidates(pw):
-    """월드 좌표 점 (H,W,3) → 후보 지도(0 없음, 1 바닥, 2.. 좌석 번호+1)와 좌석 목록."""
+def pixel_normals(pw):
+    """월드 좌표 점 (H,W,3) → 픽셀별 면 법선 (H,W,3). 부호는 정하지 않음."""
     from scipy import ndimage
     ps = ndimage.uniform_filter(pw, size=(SMOOTH_PX, SMOOTH_PX, 1))  # 픽셀 단위 깊이 잡음 평균
     du, dv = np.gradient(ps, axis=1), np.gradient(ps, axis=0)
     n = np.cross(du, dv)
-    n /= np.linalg.norm(n, axis=-1, keepdims=True) + 1e-12
+    return n / (np.linalg.norm(n, axis=-1, keepdims=True) + 1e-12)
+
+
+def surface_candidates(pw):
+    """월드 좌표 점 (H,W,3) → 후보 지도(0 없음, 1 바닥, 2.. 좌석 번호+1)와 좌석 목록."""
+    from scipy import ndimage
+    n = pixel_normals(pw)
     flat = np.abs(n[..., 1]) > np.cos(np.radians(FLAT_DEG))
     flat = ndimage.binary_opening(flat, iterations=2, border_value=1)  # 깊이 경계의 잡음 픽셀 제거
     y = pw[..., 1]
@@ -180,6 +186,68 @@ def obstacle_cloud(pw, label_map, floor_ids, stride=OBSTACLE_STRIDE_PX):
     p, ids = pw[v, u], label_map[v, u].astype(np.int32)
     ok = np.isfinite(p).all(-1) & (p[..., 1] > FLOOR_TOL_M) & ~np.isin(ids, list(floor_ids))
     return p[ok].astype(np.float32), ids[ok], np.stack([u, v], -1)[ok].astype(np.int32)
+
+
+# 벽·등받이·좌석 면 (⑤) 기준값
+VERTICAL_TILT_DEG = 30        # 벽·등받이 픽셀: 면이 수직에서 이 각도 이내 (등받이는 뒤로 10~25° 눕는 경우 많음)
+BACKREST_ABOVE_SEAT_M = 0.05  # 등받이: 같은 물체 좌석 면보다 이만큼 위 픽셀만
+MIN_SURFACE_PX = 500          # 면을 만들 최소 픽셀 수
+MIN_SURFACE_SIZE_M = 0.15     # 가로·세로 둘 다 이 이상이어야 면으로 인정 (테이블 모서리 등 제외)
+SURFACE_PCT = (2, 98)         # 면 경계 백분위
+SURFACE_USE = {"wall": ["collision", "lean"], "backrest": ["collision", "lean"], "seat": ["sit"]}
+
+
+def fit_surface(p, cam_pos):
+    """면 점 (N,3 월드) → 평면 법선 + 보이는 범위의 사각 경계.
+    법선은 카메라 쪽(빈 공간 쪽). 세운 면은 가로축 수평·세로축 위, 누운 면은 가로축 = 월드 X.
+    ponytail: 경계는 면 축에 맞춘 사각형. 비스듬한 좌석·곡면 등받이는 넉넉하게 잡힘, 필요하면 윤곽 다각형으로"""
+    n, d, ratio = fit_floor(p)  # 이름은 floor지만 일반 RANSAC 평면 맞춤
+    inl = p[np.abs(p @ n + d) < 0.02]
+    c = np.median(inl, 0)
+    if n @ (cam_pos - c) < 0:
+        n = -n
+    up = np.array([0.0, 1.0, 0.0])
+    u = np.cross(n, up) if abs(n[1]) < np.cos(np.radians(45)) else np.array([1.0, 0, 0]) - n[0] * n
+    u /= np.linalg.norm(u)
+    v = np.cross(u, n)
+    c = c - (c - inl.mean(0)) @ n * n  # 면 위로 투영
+    (a0, a1), (b0, b1) = np.percentile((inl - c) @ np.stack([u, v]).T, SURFACE_PCT, axis=0).T
+    corners = [c + u * a + v * b for a, b in ((a0, b0), (a1, b0), (a1, b1), (a0, b1))]
+    return {"normal_world": np.round(n, 4).tolist(),
+            "center_world": np.round(c + u * (a0 + a1) / 2 + v * (b0 + b1) / 2, 3).tolist(),
+            "boundary_world": np.round(corners, 3).tolist(),
+            "axes_world": {"u": np.round(u, 4).tolist(), "v": np.round(v, 4).tolist()},
+            "size_m": [round(float(a1 - a0), 3), round(float(b1 - b0), 3)],
+            "tilt_from_vertical_deg": round(float(np.degrees(np.arcsin(min(abs(n[1]), 1.0)))), 1),
+            "inlier_ratio": round(ratio, 3), "point_count": int(len(p))}
+
+
+def build_surfaces(pw, label_map, objects, seats, cand, cam_pos):
+    """벽(wall 라벨의 수직 픽셀) · 등받이(좌석이 있는 물체에서 좌석보다 위의 수직 픽셀) · 좌석 면 목록."""
+    vertical = np.abs(pixel_normals(pw)[..., 1]) < np.sin(np.radians(VERTICAL_TILT_DEG))
+    out = []
+
+    def add(sid, kind, mask, **link):
+        if mask.sum() < MIN_SURFACE_PX:
+            return
+        s = fit_surface(pw[mask], cam_pos)
+        if min(s["size_m"]) < MIN_SURFACE_SIZE_M:
+            return
+        out.append({"id": sid, "kind": kind, **link, **s, "use": SURFACE_USE[kind],
+                    "evidence": {"plane": "observed", "boundary": "visible_extent"}})
+
+    for o in objects:
+        vis = label_map == o["id"]
+        if o["label"] == "wall":
+            add(f"wall_{o['id']}", "wall", vis & vertical, object_id=o["id"])
+        on = [s for s in seats if s["object_id"] == o["id"]]
+        if on and o["label"] not in BACKGROUND_LABELS:
+            above = pw[..., 1] > max(s["height_m"] for s in on) + BACKREST_ABOVE_SEAT_M
+            add(f"backrest_{o['id']}", "backrest", vis & vertical & above,
+                object_id=o["id"], seat_ids=[s["id"] for s in on])
+    for s in seats:
+        add(f"seat_{s['id']}", "seat", cand == s["id"], object_id=s["object_id"], seat_id=s["id"])
+    return out
 
 
 # ---------- 모델 ----------
@@ -372,7 +440,7 @@ def main():
         depth = depth * k  # 깊이 배율만 틀린 경우 모든 3D 값이 같은 비율로 바뀜
         plane, objects, label_map = build_3d(depth, K, objs, h, w)
 
-    cand, seats, floor_cand, obstacles = np.zeros((h, w), np.uint8), [], None, None
+    cand, seats, floor_cand, obstacles, surfaces = np.zeros((h, w), np.uint8), [], None, None, []
     if plane is not None:
         print("[후보] 바닥·좌석 후보...")
         T = plane["cam_to_world"]
@@ -390,6 +458,8 @@ def main():
         floor_cand = {"id": 1, "pixel_area": int(fm.sum()),
                       "x_range_m": np.percentile(pw[fm][:, 0], [5, 95]).round(2).tolist() if fm.any() else None,
                       "z_range_m": np.percentile(pw[fm][:, 2], [5, 95]).round(2).tolist() if fm.any() else None}
+        print("[면] 벽·등받이·좌석 평면...")
+        surfaces = build_surfaces(pw, label_map, objects, seats, cand, np.array(T["t"]))
         floor_ids = {o["id"] for o in objects if o["label"] == FLOOR_LABEL}
         pts_w, obj_ids, pix = obstacle_cloud(pw, label_map, floor_ids)
         np.savez_compressed(out_dir / "obstacles.npz", points_world=pts_w,
@@ -424,7 +494,7 @@ def main():
     info = {
         "image": {"file": Path(args.image).name, "width": w, "height": h,
                   "original_size": [round(w / s), round(h / s)], "scale": round(s, 6)},
-        "schema_version": "geometry.v2",
+        "schema_version": "geometry.v3",
         "camera": {k: round(v, 3) for k, v in K.items()},
         "camera_source": camera_source(exif, K_full, full_size, s),
         "scale_evidence": scale_evidence(calib, plane),
@@ -448,6 +518,9 @@ def main():
             "floor": floor_cand,
             "seats": seats,
         },
+        "surfaces": surfaces,
+        "surfaces_note": ("벽·등받이·좌석 평면. normal_world는 빈 공간(카메라) 쪽. boundary_world는 보이는 범위의 "
+                          "사각형(u→v 순 4점)이며 가려진 쪽으로 더 이어질 수 있음. id는 placement의 surface_id로 사용"),
         "obstacles": obstacles,
     }
     (out_dir / "spatial_info.json").write_text(json.dumps(info, ensure_ascii=False, indent=2), encoding="utf-8")
