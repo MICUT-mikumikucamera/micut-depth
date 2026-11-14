@@ -197,6 +197,24 @@ assert not ok_v[85, 75] and ok_v[85, 65], "바닥 아래 점은 무효"
 assert why["nonfinite"] == 2 and why["below_floor"] == 100 and why["edge"] > 0, why
 ok_nofloor, why2 = depth_validity(dv)                # 바닥을 못 찾으면 바닥 아래 판정은 생략
 assert ok_nofloor[85, 75] and "below_floor" not in why2
+# 좌석-물체 연결: 벽 위는 제외, 탐지된 물체 위는 연결, 라벨 없는 곳은 모양만으로 인정
+from pipeline import link_seats
+lm_s = np.zeros((40, 30), np.uint8); lm_s[:, 10:20] = 1; lm_s[:, 20:] = 2      # 0 미분류 | 1 wall | 2 chair
+cand_s = np.zeros((40, 30), np.uint8); cand_s[5:15, 2:8] = 2; cand_s[5:15, 12:18] = 3; cand_s[5:15, 22:28] = 4
+seats_s = [{"id": 2, "height_m": 0.45}, {"id": 3, "height_m": 0.4}, {"id": 4, "height_m": 0.46}]
+objs_s = [{"id": 1, "label": "wall"}, {"id": 2, "label": "chair"}]
+linked, cand_l = link_seats(seats_s, cand_s, lm_s, objs_s)
+by = {s["id"]: s for s in linked}
+assert set(by) == {2, 4}, "벽 위 좌석(3)만 제외"
+assert by[2]["object_id"] is None and by[2]["on_object"] is None and by[2]["evidence"] == "geometry_only"
+assert by[4]["object_id"] == 2 and by[4]["on_object"] == "chair" and by[4]["evidence"] == "detected_object"
+assert not (cand_l == 3).any() and (cand_s == 3).any(), "후보 지도에서도 제외, 입력은 그대로"
+# 물체가 없는(object_id None) 좌석끼리는 같은 물체로 보지 않음 → 가려진 좌석 추정 안 함
+pair_none = [seat(3, -1.0, -0.6), seat(2, 0.6, 1.0)]
+for s in pair_none:
+    s["object_id"] = None
+assert infer_hidden_seats(pair_none, np.full((Hh, Ww), 0.5), K, R, t, lab4) == []
+
 # 카메라·배율 근거: EXIF 초점 / 가정 초점(--focal35) / 둘 다 없으면 중단, 보정 근거와 카메라 높이 상식 검사
 from pipeline import intrinsics_from_exif, camera_source, scale_evidence
 
