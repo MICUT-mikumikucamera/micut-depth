@@ -82,6 +82,47 @@ SMOOTH_PX = 11               # 면 기울기 계산 전 평균 범위(px, 768x10
 BACKGROUND_LABELS = {"wall", "floor"}  # 좌석 후보는 이것 말고 탐지된 사물 위에서만 인정 (벽 아래쪽 깊이 휨 오탐 방지)
 
 
+SEAT_CLEAR_M = (0.15, 1.0)    # 앉을 공간: 좌석 면 위 이 높이 구간이 비어 있어야 함
+SEAT_BLOCKED_MAX = 0.05       # 그 구간에 있는 점이 좌석 넓이의 이 비율을 넘으면 '위가 막힘' (선반, 테이블 밑 의자)
+MIN_GEOM_SEAT_PX = 1000       # 라벨 없는 좌석의 최소 픽셀 수 (768x1024 기준. 선반 가장자리 조각 제외)
+
+
+def blocked_above(st, mask, pw):
+    """좌석 가운데(가장자리·등받이 뺀 20~80% 구역) 위 SEAT_CLEAR_M 높이에 있는 점 수 / 좌석 픽셀 수."""
+    p = pw[mask]
+    (x0, z0), (x1, z1) = np.percentile(p[:, [0, 2]], [20, 80], axis=0)
+    h, y = st["height_m"], pw[..., 1]
+    over = ((pw[..., 0] >= x0) & (pw[..., 0] <= x1) & (pw[..., 2] >= z0) & (pw[..., 2] <= z1)
+            & (y > h + SEAT_CLEAR_M[0]) & (y < h + SEAT_CLEAR_M[1]))
+    return over.sum() / mask.sum()
+
+
+def link_seats(seats, cand, label_map, objects, pw, min_geom_px=MIN_GEOM_SEAT_PX):
+    """좌석 후보 → 올라앉은 물체 연결 → (남은 seats, 새 cand, 제외 목록[id·reason]).
+    제외: 벽·바닥 위(벽 아래쪽 깊이 휨 오탐) / 위가 막힘 / 라벨 없는데 너무 작음.
+    탐지 안 된 곳(라벨 0) 위는 3D 형태만으로 인정(evidence geometry_only) → 라벨 목록에 없는 의자도 좌석.
+    ponytail: 라벨 없는 좌석은 물체가 없어 등받이 연결·가려진 좌석 추정 대상 아님. 이름 없는 물체 분할(SAM 자동)을 붙이면 해결"""
+    names = {o["id"]: o["label"] for o in objects}
+    cand, out, rejected = cand.copy(), [], []
+    for st in seats:
+        m = cand == st["id"]
+        ids, cnt = np.unique(label_map[m], return_counts=True)
+        top = int(ids[cnt.argmax()])
+        blocked = blocked_above(st, m, pw)
+        reason = ("on_background" if names.get(top) in BACKGROUND_LABELS else
+                  "blocked_above" if blocked > SEAT_BLOCKED_MAX else
+                  "too_small_without_label" if not top and m.sum() < min_geom_px else None)
+        if reason:
+            cand[m] = 0
+            rejected.append({"id": st["id"], "reason": reason, "pixel_area": int(m.sum()),
+                             "blocked_above_ratio": round(float(blocked), 3)})
+            continue
+        out.append({**st, "object_id": top or None, "on_object": names.get(top),
+                    "evidence": "detected_object" if top else "geometry_only",
+                    "blocked_above_ratio": round(float(blocked), 3)})
+    return out, cand, rejected
+
+
 def pixel_normals(pw):
     """월드 좌표 점 (H,W,3) → 픽셀별 면 법선 (H,W,3). 부호는 정하지 않음."""
     from scipy import ndimage
@@ -336,7 +377,7 @@ def infer_hidden_seats(surfaces, depth, K, R, t, label_map):
     ponytail: 좌석이 월드 X 방향으로 늘어서 있다고 가정. 꺾인 벤치(L자)는 놓침, 필요하면 면 u축 기준으로"""
     out, by_obj = [], {}
     for s in surfaces:
-        if s["kind"] == "seat":
+        if s["kind"] == "seat" and s["object_id"] is not None:  # 물체 없는 좌석끼리는 같은 물체로 보지 않음
             by_obj.setdefault(s["object_id"], []).append(s)
     for oid, ss in by_obj.items():
         ss = sorted(ss, key=lambda s: s["center_world"][0])
@@ -599,20 +640,13 @@ def main():
         plane, objects, label_map = build_3d(depth, K, objs, h, w)
 
     cand, seats, floor_cand, obstacles, surfaces = np.zeros((h, w), np.uint8), [], None, None, []
-    inferred, observation = [], None
+    inferred, observation, seats_rejected = [], None, []
     if plane is not None:
         print("[후보] 바닥·좌석 후보...")
         T = plane["cam_to_world"]
         pw = unproject(depth, K) @ np.array(T["R"]).T + np.array(T["t"])
         cand, seats = surface_candidates(pw)
-        for st in seats:  # 어느 사물 위인지
-            ids, cnt = np.unique(label_map[cand == st["id"]], return_counts=True)
-            top = int(ids[cnt.argmax()])
-            st["object_id"] = top or None
-            st["on_object"] = next((o["label"] for o in objects if o["id"] == top), None)
-        for st in [st for st in seats if st["on_object"] in BACKGROUND_LABELS | {None}]:
-            cand[cand == st["id"]] = 0
-            seats.remove(st)
+        seats, cand, seats_rejected = link_seats(seats, cand, label_map, objects, pw)
         fm = cand == 1
         floor_cand = {"id": 1, "pixel_area": int(fm.sum()),
                       "x_range_m": np.percentile(pw[fm][:, 0], [5, 95]).round(2).tolist() if fm.any() else None,
@@ -705,7 +739,11 @@ def main():
         "candidates": {
             "png": "candidates.png 픽셀값: 0 후보 아님, 1 바닥 후보, 2 이상 = seats[].id",
             "rule": {"flat_deg": FLAT_DEG, "floor_tol_m": FLOOR_TOL_M,
-                     "seat_height_m": list(SEAT_RANGE_M), "seat_min_size_m": SEAT_MIN_SIZE_M},
+                     "seat_height_m": list(SEAT_RANGE_M), "seat_min_size_m": SEAT_MIN_SIZE_M,
+                     "seat_clearance_m": list(SEAT_CLEAR_M), "seat_blocked_max_ratio": SEAT_BLOCKED_MAX,
+                     "min_px_without_label": MIN_GEOM_SEAT_PX,
+                     "evidence": "detected_object = 탐지된 물체 위 / geometry_only = 라벨 없이 3D 형태만으로 인정"},
+            "seats_rejected": seats_rejected,
             "floor": floor_cand,
             "seats": seats,
         },

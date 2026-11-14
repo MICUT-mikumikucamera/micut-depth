@@ -201,14 +201,23 @@ assert ok_nofloor[85, 75] and "below_floor" not in why2
 from pipeline import link_seats
 lm_s = np.zeros((40, 30), np.uint8); lm_s[:, 10:20] = 1; lm_s[:, 20:] = 2      # 0 미분류 | 1 wall | 2 chair
 cand_s = np.zeros((40, 30), np.uint8); cand_s[5:15, 2:8] = 2; cand_s[5:15, 12:18] = 3; cand_s[5:15, 22:28] = 4
-seats_s = [{"id": 2, "height_m": 0.45}, {"id": 3, "height_m": 0.4}, {"id": 4, "height_m": 0.46}]
+cand_s[25:35, 2:8] = 5                                                          # 라벨 없는 곳, 위에 선반 있음
+rr, cc = np.mgrid[0:40, 0:30]
+pw_s = np.stack([cc * 0.1, np.zeros((40, 30)), rr * 0.1], -1)                  # 픽셀마다 다른 X·Z
+for sid, hgt in ((2, 0.45), (3, 0.4), (4, 0.46), (5, 0.45)):
+    pw_s[cand_s == sid, 1] = hgt
+pw_s[20:24, 2:8, 1], pw_s[20:24, 2:8, 2] = 0.9, 3.0                            # 좌석 5 바로 위 0.45m 높이의 선반 판
+seats_s = [{"id": 2, "height_m": 0.45}, {"id": 3, "height_m": 0.4}, {"id": 4, "height_m": 0.46}, {"id": 5, "height_m": 0.45}]
 objs_s = [{"id": 1, "label": "wall"}, {"id": 2, "label": "chair"}]
-linked, cand_l = link_seats(seats_s, cand_s, lm_s, objs_s)
+linked, cand_l, rejected = link_seats(seats_s, cand_s, lm_s, objs_s, pw_s, min_geom_px=50)
 by = {s["id"]: s for s in linked}
-assert set(by) == {2, 4}, "벽 위 좌석(3)만 제외"
+assert set(by) == {2, 4}, "벽 위 좌석(3)·위가 막힌 좌석(5) 제외"
 assert by[2]["object_id"] is None and by[2]["on_object"] is None and by[2]["evidence"] == "geometry_only"
 assert by[4]["object_id"] == 2 and by[4]["on_object"] == "chair" and by[4]["evidence"] == "detected_object"
-assert not (cand_l == 3).any() and (cand_s == 3).any(), "후보 지도에서도 제외, 입력은 그대로"
+assert {r["id"]: r["reason"] for r in rejected} == {3: "on_background", 5: "blocked_above"}, rejected
+assert not (cand_l == 3).any() and not (cand_l == 5).any() and (cand_s == 3).any(), "후보 지도에서도 제외, 입력은 그대로"
+_, _, rej_small = link_seats(seats_s, cand_s, lm_s, objs_s, pw_s, min_geom_px=100)  # 라벨 없는 좌석은 최소 크기 필요
+assert {r["id"]: r["reason"] for r in rej_small}[2] == "too_small_without_label"
 # 물체가 없는(object_id None) 좌석끼리는 같은 물체로 보지 않음 → 가려진 좌석 추정 안 함
 pair_none = [seat(3, -1.0, -0.6), seat(2, 0.6, 1.0)]
 for s in pair_none:
