@@ -19,11 +19,12 @@ FLOOR_LABEL = "floor"
 
 # ---------- 카메라 / 기하 (torch 불필요, test_geometry.py에서 검증) ----------
 
-def intrinsics_from_exif(exif, w, h):
-    """35mm 환산 초점거리로 fx 계산. 세운(transpose 후) 이미지 크기 w, h 기준."""
-    f35 = exif.get_ifd(0x8769).get(0xA405)  # FocalLengthIn35mmFilm
+def intrinsics_from_exif(exif, w, h, fallback_f35=None):
+    """35mm 환산 초점거리로 fx 계산. 세운(transpose 후) 이미지 크기 w, h 기준.
+    EXIF에 없으면 fallback_f35(--focal35) 사용 → camera_source.intrinsics = assumed_35mm"""
+    f35 = exif.get_ifd(0x8769).get(0xA405) or fallback_f35  # FocalLengthIn35mmFilm
     if not f35:
-        raise SystemExit("EXIF에 35mm 환산 초점거리가 없음 → 주의.md 2번 참고")
+        raise SystemExit("EXIF에 35mm 환산 초점거리가 없음 → 주의.md 2번 참고 (테스트용이면 --focal35 26)")
     fx = float(f35) / 36.0 * max(w, h)
     return {"fx": fx, "fy": fx, "cx": w / 2.0, "cy": h / 2.0, "focal_35mm": float(f35)}
 
@@ -121,9 +122,11 @@ def surface_candidates(pw):
 
 DET_THRESHOLD = 0.3    # 물체 탐지 점수 하한
 NMS_IOU = 0.5          # 같은 라벨 박스끼리 이 이상 겹치면 같은 물체로 보고 낮은 점수 제거
+CROSS_LABEL_IOU = 0.8  # 다른 라벨끼리는 거의 같은 박스일 때만 같은 물체로 봄 (의자 옆 테이블처럼 일부 겹침은 유지)
 MAX_PER_LABEL = 10     # 라벨당 최대 인스턴스 수 (masks.png가 uint8이라 전체 255개 한도)
 OBSTACLE_STRIDE_PX = 4  # 장애물 점군 샘플 간격 (768x1024 기준 약 5만 점)
 MIN_BOX_POINTS = 200   # 3D 상자를 만들 최소 보이는 픽셀 수
+LEAK_KEEP_MIN_RATIO = 0.1  # 바닥 높이 픽셀을 뺀 뒤 원래 마스크의 이 비율 미만만 남으면 바닥을 잘못 잡은 탐지로 보고 제외
 BOX_PCT = (2, 98)      # 상자 가로·앞뒤 범위 백분위 (5~95는 모서리가 깎여 회전각 오차 7°, 2~98은 3° 이내)
 YAW_MIN_AREA_GAIN = 0.9  # 최소 면적이 최대 면적의 이 비율 미만이어야 회전각을 신뢰
 CAM_HEIGHT_RANGE_M = (1.0, 2.0)  # 손으로 든 폰 높이 상식 범위 (배율 이상 감지용)
@@ -140,6 +143,41 @@ def nms(boxes, scores, iou=NMS_IOU):
         if not keep or (inter / (area(boxes[i]) + area(boxes[keep]) - inter + 1e-9)).max() < iou:
             keep.append(int(i))
     return keep
+
+
+def dedupe_labels(found):
+    """[(label, box, score)] → 다른 라벨이 같은 물체를 잡은 경우(박스 IoU ≥ CROSS_LABEL_IOU) 점수 높은 것만.
+    벽·바닥은 물체와 박스가 겹치는 게 정상이라 대상 아님."""
+    fg = [i for i, f in enumerate(found) if f[0] not in BACKGROUND_LABELS]
+    boxes = np.array([found[i][1] for i in fg], float).reshape(-1, 4)
+    keep = {fg[k] for k in nms(boxes, np.array([found[i][2] for i in fg]), CROSS_LABEL_IOU)}
+    return [f for i, f in enumerate(found) if i in keep or f[0] in BACKGROUND_LABELS]
+
+
+def assign_pixels(objs, depth):
+    """겹친 마스크 픽셀의 주인 정하기 → (남길 물체, label_map uint8, 값 = 순서+1).
+    배경(벽·바닥)을 넓은 것부터 먼저, 물체는 먼 것부터(마스크 깊이 중앙값) 칠해서 겹친 곳은 앞 물체가 차지.
+    거리가 같으면 점수 높은 쪽이 나중(위). 칠한 뒤 원래 마스크의 LEAK_KEEP_MIN_RATIO 미만만 보이면 중복 탐지로 제외."""
+    def order(o):
+        bg = o["label"] in BACKGROUND_LABELS
+        return (not bg, -float(o["mask"].sum()) if bg else -float(np.median(depth[o["mask"]])), o["score"])
+
+    def paint(objs):
+        lm = np.zeros(depth.shape, np.uint8)
+        for i, o in enumerate(objs, 1):
+            lm[o["mask"]] = i
+        return lm
+
+    objs = sorted(objs, key=order)[:255]
+    lm = paint(objs)
+    vis = np.bincount(lm.ravel(), minlength=len(objs) + 1)
+    dup = {i for i, o in enumerate(objs, 1) if o["label"] not in BACKGROUND_LABELS
+           and vis[i] < max(MIN_BOX_POINTS, LEAK_KEEP_MIN_RATIO * o["mask"].sum())}
+    if not dup:
+        return objs, lm
+    print(f"  다른 물체에 거의 다 가려진 중복 탐지 제외: {[objs[i - 1]['label'] for i in sorted(dup)]}")
+    objs = [o for i, o in enumerate(objs, 1) if i not in dup]
+    return objs, paint(objs)
 
 
 def fit_box(p):
@@ -355,14 +393,22 @@ def detect_and_segment(img, labels):
         found += [(label, boxes[i].tolist(), float(scores[i])) for i in keep]
     if not found:
         raise SystemExit(f"탐지된 물체 없음 (labels={labels})")
+    dup = len(found)
+    found = dedupe_labels(found)
+    if dup > len(found):
+        print(f"  다른 라벨 중복 박스 {dup - len(found)}개 제외")
 
     sp = SamProcessor.from_pretrained(SAM_MODEL)
     sam = SamModel.from_pretrained(SAM_MODEL)
     sin = sp(img, input_boxes=[[f[1] for f in found]], return_tensors="pt")
+    # 후보 마스크 3개 중 SAM 자체 품질 점수(iou_scores)가 가장 높은 것.
+    # 단일 출력은 바닥이 넓게 보이는 박스에서 의자 대신 바닥을 고른 사례 있음 (manychairs 0.51 의자)
     with torch.no_grad():
-        sout = sam(**sin, multimask_output=False)
-    masks = sp.image_processor.post_process_masks(
-        sout.pred_masks, sin["original_sizes"], sin["reshaped_input_sizes"])[0][:, 0].numpy()
+        sout = sam(**sin, multimask_output=True)
+    cands = sp.image_processor.post_process_masks(
+        sout.pred_masks, sin["original_sizes"], sin["reshaped_input_sizes"])[0].numpy()  # (N, 3, H, W)
+    best = sout.iou_scores[0].argmax(-1).numpy()
+    masks = cands[np.arange(len(cands)), best]
     return [{"label": lb, "score": sc, "box": bx, "mask": m}
             for (lb, bx, sc), m in zip(found, masks)]
 
@@ -400,13 +446,25 @@ def build_3d(depth, K, objs, h, w):
         plane["camera_pitch_down_deg"] = round(pitch, 1)
         plane["cam_to_world"] = {"R": R.round(6).tolist(), "t": t.round(6).tolist(),
                                  "formula": "p_world = R @ p_cam + t,  p_cam = R.T @ (p_world - t)"}
+        # 물체 마스크가 바닥으로 번진 픽셀은 바닥 (SAM이 의자 다리 사이 바닥을 같이 잡는 경우)
+        on_floor = (pts @ R.T + t)[..., 1] <= FLOOR_TOL_M
+        def floor_leak(o, kept):  # 남은 픽셀이 너무 적거나 원래 마스크 대부분이 바닥이었음
+            return kept.sum() < max(MIN_BOX_POINTS, LEAK_KEEP_MIN_RATIO * o["mask"].sum())
+        keep = []
+        for o in objs:
+            if o["label"] in BACKGROUND_LABELS:
+                keep.append(o)
+            elif floor_leak(o, o["mask"] & ~on_floor):
+                print(f"  바닥뿐인 탐지 제외: {o['label']} (점수 {o['score']:.2f})")
+            else:
+                keep.append({**o, "mask": o["mask"] & ~on_floor})
+        objs = keep
     else:
         print("  바닥 마스크 없음 → 월드 좌표 생략")
 
-    label_map = np.zeros((h, w), np.uint8)
+    objs, label_map = assign_pixels(objs, depth)
     objects = []
-    for i, o in enumerate(objs, 1):  # objs는 넓은 순 → 물체가 배경 위에 덮어씀
-        label_map[o["mask"]] = i
+    for i, o in enumerate(objs, 1):
         p = pts[o["mask"]]
         info = {"id": i, "label": o["label"], "score": round(o["score"], 3),
                 "bbox_2d": [round(v, 1) for v in o["box"]],
@@ -438,7 +496,9 @@ EXIF_ROTATION_CW = {1: 0, 3: 180, 6: 90, 8: 270}  # Orientation 태그 → 세�
 
 def camera_source(exif, K_full, full_size, s):
     o = int(exif.get(0x0112, 1))
-    return {"intrinsics": "exif_35mm", "focal_35mm": K_full["focal_35mm"],
+    from_exif = bool(exif.get_ifd(0x8769).get(0xA405))
+    return {"intrinsics": "exif_35mm" if from_exif else "assumed_35mm", "assumed": not from_exif,
+            "focal_35mm": K_full["focal_35mm"],
             "formula": "fx = focal_35mm / 36 * 긴 변 px (세운 원본 기준) * scale",
             "exif_orientation": o, "rotation_cw_deg": EXIF_ROTATION_CW.get(o),
             "mirrored": o in (2, 4, 5, 7), "crop_xywh": None,
@@ -481,15 +541,16 @@ def coordinate_contract(plane, w, h):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("image")
-    ap.add_argument("--labels", default="table,floor,wall,sofa")
+    ap.add_argument("--labels", default="table,floor,wall,sofa,chair")
     ap.add_argument("--ref", help='실측 높이로 깊이 배율 보정. 예: --ref "table=0.80"')
+    ap.add_argument("--focal35", type=float, help="EXIF 없는 사진용 35mm 환산 초점거리 가정값 (폰 메인 카메라 약 24~26)")
     args = ap.parse_args()
     labels = [s.strip() for s in args.labels.split(",") if s.strip()]
 
     src = Image.open(args.image)
     exif = src.getexif()
     img = ImageOps.exif_transpose(src).convert("RGB")  # 회전 먼저 (주의.md 1번)
-    K_full = intrinsics_from_exif(exif, *img.size)
+    K_full = intrinsics_from_exif(exif, *img.size, fallback_f35=args.focal35)
     full_size = img.size
     s = WORK_LONG_SIDE / max(img.size)
     img = img.resize((round(img.width * s), round(img.height * s)), Image.LANCZOS)
@@ -499,10 +560,7 @@ def main():
     out_dir.mkdir(parents=True, exist_ok=True)
 
     print("[Step 1] 마스크 추출...")
-    objs = detect_and_segment(img, labels)
-    # 칠하는 순서: 배경(벽·바닥) 먼저, 그 위에 물체. 같은 그룹은 넓은 것부터 (좁은 것이 위에 남음)
-    # → 낮은 점수의 '벽' 박스가 등받이를 덮어쓰는 문제 방지
-    objs = sorted(objs, key=lambda o: (o["label"] not in BACKGROUND_LABELS, -o["mask"].sum()))[:255]
+    objs = detect_and_segment(img, labels)  # 칠하는 순서·겹침 처리는 build_3d의 assign_pixels
     print("[Step 2] 깊이 추정...")
     depth = estimate_depth(img)
     print("[Step 3] 3D 변환 + 바닥면...")

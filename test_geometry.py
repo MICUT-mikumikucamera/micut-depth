@@ -151,4 +151,34 @@ assert hid[0]["support"]["occluded_by_object_id"] == 5 and hid[0]["support"]["se
 assert infer_hidden_seats(pair, np.full((Hh, Ww), 50.0), K, R, t, lab4) == [], "너머가 보이면 = 비어 있음 → 추정 안 함"
 pair[1]["center_world"][1] = 0.6
 assert infer_hidden_seats(pair, np.full((Hh, Ww), 0.5), K, R, t, lab4) == [], "높이가 다르면 이어진 좌석 아님"
+# 물체 마스크가 바닥으로 번진 경우: 바닥 높이 픽셀은 물체에서 빼고, 바닥뿐인 '물체'는 버림
+from pipeline import build_3d
+dep_b = depth_f.copy()
+dep_b[:, 300:340] = np.minimum(dep_b[:, 300:340], 1.0)
+full = np.ones((Hh, Ww), bool)
+leak = np.zeros((Hh, Ww), bool); leak[400:, :200] = True            # 바닥만 덮은 '의자'
+real = np.zeros((Hh, Ww), bool); real[:, 290:350] = True             # 기둥 + 양옆 바닥 조금
+objs_b = [{"label": "floor", "score": 0.9, "box": [0, 0, Ww, Hh], "mask": full},
+          {"label": "chair", "score": 0.5, "box": [0, 400, 200, Hh], "mask": leak},
+          {"label": "chair", "score": 0.5, "box": [290, 0, 350, Hh], "mask": real}]
+_, objects_b, lm_b = build_3d(dep_b, K, objs_b, Hh, Ww)
+assert [o["label"] for o in objects_b] == ["floor", "chair"], [o["label"] for o in objects_b]
+assert (lm_b[:, 300:340] == 2).all() and not (lm_b[:, 290:300] == 2).any(), "기둥만 남고 옆 바닥은 빠짐"
+# 다른 라벨이 같은 물체를 잡음(테이블을 chair로도): 거의 같은 박스면 높은 점수만. 배경 라벨·떨어진 박스는 유지
+from pipeline import dedupe_labels
+found = [("table", [112, 377, 665, 905], 0.72), ("chair", [113, 378, 665, 906], 0.47),
+         ("chair", [700, 300, 760, 500], 0.40), ("wall", [112, 377, 665, 905], 0.30)]
+assert [f[0] for f in dedupe_labels(found)] == ["table", "chair", "wall"], dedupe_labels(found)
+assert dedupe_labels(found)[1][1] == [700, 300, 760, 500]
+# 겹친 픽셀 주인: 가까운 물체가 차지(넓이와 무관), 거의 다 가려진 중복 탐지는 제외, 배경은 맨 아래
+from pipeline import assign_pixels
+dep_a = np.full((100, 120), 3.0); dep_a[:, :60] = 0.9; dep_a[:, 110:] = 5.0
+cols = lambda a, b: np.pad(np.ones((100, b - a), bool), ((0, 0), (a, 120 - b)))
+A = {"label": "chair", "score": 0.5, "mask": cols(0, 60)}                     # 앞 의자 (좁음)
+B = {"label": "chair", "score": 0.4, "mask": cols(40, 100)}                   # 뒤 의자 (40~60이 A와 겹침)
+C = {"label": "chair", "score": 0.3, "mask": cols(45, 60) | cols(110, 111)}  # A의 일부를 다시 잡은 중복
+W = {"label": "wall", "score": 0.9, "mask": cols(0, 120)}
+kept, lm_a = assign_pixels([B, C, W, A], dep_a)
+assert [o["score"] for o in kept] == [0.9, 0.4, 0.5], [o["score"] for o in kept]  # 벽, 뒤 의자, 앞 의자 순 / C 제외
+assert (lm_a[:, 40:60] == 3).all() and (lm_a[:, 60:100] == 2).all() and (lm_a[:, 100:] == 1).all()
 print("geometry OK", round(d, 4), round(ratio, 3))
