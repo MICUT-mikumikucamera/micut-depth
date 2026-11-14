@@ -181,4 +181,20 @@ W = {"label": "wall", "score": 0.9, "mask": cols(0, 120)}
 kept, lm_a = assign_pixels([B, C, W, A], dep_a)
 assert [o["score"] for o in kept] == [0.9, 0.4, 0.5], [o["score"] for o in kept]  # 벽, 뒤 의자, 앞 의자 순 / C 제외
 assert (lm_a[:, 40:60] == 3).all() and (lm_a[:, 60:100] == 2).all() and (lm_a[:, 100:] == 1).all()
+# 깊이 신뢰 영역(depth_validity): 값 없음 / 경계에서 튀는 깊이 / 바닥 아래(반사) → 무효, 매끈한 면은 유효
+from pipeline import depth_validity
+dv = np.full((100, 100), 2.0)
+dv[:, 50:] = 3.0                     # 2m → 3m 계단: 경계 픽셀은 떠 있는 점
+dv[10, 10], dv[20, 20] = np.nan, 0.0
+dv[60:, :40] = 2.0 + np.arange(40) * 0.002  # 완만한 기울기(픽셀당 0.1%)는 정상 면
+pw_v = np.zeros((100, 100, 3)); pw_v[..., 1] = 0.5; pw_v[80:90, 70:80, 1] = -0.3  # 바닥 아래 30cm
+ok_v, why = depth_validity(dv, pw_v)
+assert ok_v.dtype == bool and ok_v.shape == (100, 100)
+assert not ok_v[10, 10] and not ok_v[20, 20], "값 없음·0은 무효"
+assert not ok_v[30, 49] and not ok_v[30, 50], "깊이 계단 경계는 무효"
+assert ok_v[30, 20] and ok_v[30, 80] and ok_v[70, 5:35].all(), "매끈한 면은 유효"
+assert not ok_v[85, 75] and ok_v[85, 65], "바닥 아래 점은 무효"
+assert why["nonfinite"] == 2 and why["below_floor"] == 100 and why["edge"] > 0, why
+ok_nofloor, why2 = depth_validity(dv)                # 바닥을 못 찾으면 바닥 아래 판정은 생략
+assert ok_nofloor[85, 75] and "below_floor" not in why2
 print("geometry OK", round(d, 4), round(ratio, 3))
