@@ -110,4 +110,45 @@ flat = bench.copy(); flat[..., 1] = 0.75; flat[..., 2] = 2.0 - r * 0.01
 t_only = build_surfaces(flat, lab, [{"id": 4, "label": "table"}],
                         [{"id": 2, "height_m": 0.75, "object_id": 4}], np.full((100, 100), 2, np.uint8), cam)
 assert [s["kind"] for s in t_only] == ["seat"], t_only
+
+# 관측 판정(④): 카메라 = 월드(R=I, t=0), 모든 픽셀 깊이 2m
+from pipeline import classify_points, observation_grid, infer_hidden_seats, VIS
+K4 = {"fx": 100.0, "fy": 100.0, "cx": 50.0, "cy": 50.0}
+dep = np.full((100, 100), 2.0)
+st, pix = classify_points(np.array([[0, 0, 2.0], [0, 0, 3.0], [0, 0, 1.0], [0, 0, -1.0], [5, 0, 1.0]]),
+                          dep, K4, np.eye(3), np.zeros(3))
+assert st.tolist() == [VIS["observed"], VIS["occluded"], VIS["seen_past"], VIS["outside"], VIS["outside"]], st
+assert pix[0].tolist() == [50, 50]
+
+# 바닥 격자: 앞 테스트의 카메라(높이 1.5m, 30° 숙임)로 바닥 깊이를 만들고, 가운데 열들 앞에 가림막을 세움
+Hh, Ww = 480, 640
+uu, vv = np.meshgrid(np.arange(Ww) + 0.5, np.arange(Hh) + 0.5)
+ray = np.stack([(uu - K["cx"]) / K["fx"], (vv - K["cy"]) / K["fy"], np.ones_like(uu)], -1)
+nd = ray @ n
+depth_f = np.where(nd < -1e-6, -d / np.minimum(nd, -1e-6), 50.0)  # 바닥 n·p + d = 0 과의 교점 z
+depth_f[:, 300:340] = np.minimum(depth_f[:, 300:340], 1.0)      # 1m 앞 기둥이 바닥을 가림
+obst = np.array([[1.01, 0.5, 3.01]])                               # 장애물 점 하나 (칸 경계 피함)
+grid = observation_grid(depth_f, K, R, t, obst, (-2.0, 2.0), (1.5, 6.0))
+cell = lambda x, z: grid[int((z - 1.5) // 0.05), int((x + 2.0) // 0.05)]
+assert cell(-1.01, 3.01) == 1, "보이는 바닥 = 1"
+assert cell(1.01, 3.01) == 2, "장애물 칸 = 2"
+pc_hidden = (np.array([0.0, 0.0, 4.0]) - t) @ R
+assert 300 <= pc_hidden[0] / pc_hidden[2] * K["fx"] + K["cx"] < 340  # 이 바닥점은 기둥 뒤
+assert cell(0.0, 4.0) == 0, "가려진 바닥 = 0(미관측)"
+
+# 가려진 좌석 추정: 같은 물체의 같은 높이 좌석 두 개 사이 구간
+def seat(sid, x0, x1):
+    return {"id": f"seat_{sid}", "kind": "seat", "object_id": 4, "seat_id": sid,
+            "center_world": [(x0 + x1) / 2, 0.45, 2.0],
+            "boundary_world": [[x0, 0.45, 1.8], [x1, 0.45, 1.8], [x1, 0.45, 2.2], [x0, 0.45, 2.2]]}
+pair = [seat(3, -1.0, -0.6), seat(2, 0.6, 1.0)]
+lab4 = np.full((Hh, Ww), 5, np.uint8)
+hid = infer_hidden_seats(pair, np.full((Hh, Ww), 0.5), K, R, t, lab4)     # 전부 0.5m 앞에서 가려짐
+assert len(hid) == 1 and hid[0]["evidence"] == "inferred" and hid[0]["usable_for_contact"] is False, hid
+hb = np.array(hid[0]["boundary_world"])
+assert abs(hb[:, 0].min() + 0.6) < 1e-6 and abs(hb[:, 0].max() - 0.6) < 0.06 and np.allclose(hb[:, 1], 0.45)
+assert hid[0]["support"]["occluded_by_object_id"] == 5 and hid[0]["support"]["seat_ids"] == [3, 2]
+assert infer_hidden_seats(pair, np.full((Hh, Ww), 50.0), K, R, t, lab4) == [], "너머가 보이면 = 비어 있음 → 추정 안 함"
+pair[1]["center_world"][1] = 0.6
+assert infer_hidden_seats(pair, np.full((Hh, Ww), 0.5), K, R, t, lab4) == [], "높이가 다르면 이어진 좌석 아님"
 print("geometry OK", round(d, 4), round(ratio, 3))

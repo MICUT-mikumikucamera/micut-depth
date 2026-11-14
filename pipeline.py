@@ -250,6 +250,86 @@ def build_surfaces(pw, label_map, objects, seats, cand, cam_pos):
     return out
 
 
+# 가려진 공간 (④): 관측 / 미관측 / 추정 구분
+VIS_TOL_M, VIS_TOL_REL = 0.05, 0.03  # 깊이 일치 허용오차: max(5cm, 거리의 3%)
+VIS = {"outside": 0, "observed": 1, "occluded": 2, "seen_past": 3}
+GRID_CELL_M = 0.05      # 바닥 관측 격자 한 칸
+BODY_HEIGHT_M = 1.8     # 격자의 '막힘' 판정에 쓰는 장애물 높이 상한 (서 있는 캐릭터 키)
+SEAT_JOIN_DH_M = 0.06   # 같은 물체의 두 좌석 높이 차가 이 이하면 가려진 구간으로 이어졌다고 가정
+INFER_MAX_SEEN_PAST = 0.1  # 가정 구간에서 '너머가 보이는' 점 비율이 이보다 크면 비어 있다고 보고 가정 폐기
+
+
+def classify_points(p, depth, K, R, t):
+    """월드 점 (N,3) → 관측 상태 (N,) uint8 [VIS 값] + 대응 픽셀 (N,2 uv).
+    점을 사진에 투영해 그 픽셀 깊이(카메라 Z)와 비교: 같으면 observed, 더 가까운 게 있으면 occluded,
+    더 멀리까지 보이면 seen_past(그 점은 비어 있음), 화면 밖·카메라 뒤면 outside."""
+    pc = (p - t) @ R  # = R.T @ (p - t)
+    z = pc[:, 2]
+    with np.errstate(divide="ignore", invalid="ignore"):
+        u, v = np.floor(K["fx"] * pc[:, 0] / z + K["cx"]), np.floor(K["fy"] * pc[:, 1] / z + K["cy"])
+    h, w = depth.shape
+    ok = (z > 1e-6) & (u >= 0) & (u < w) & (v >= 0) & (v < h)
+    ui, vi = np.where(ok, u, 0).astype(int), np.where(ok, v, 0).astype(int)
+    dz = depth[vi, ui] - z
+    tol = np.maximum(VIS_TOL_M, VIS_TOL_REL * z)
+    state = np.select([~ok, np.abs(dz) <= tol, dz < 0], [VIS["outside"], VIS["observed"], VIS["occluded"]],
+                      VIS["seen_past"])
+    return state.astype(np.uint8), np.stack([ui, vi], -1)
+
+
+def observation_grid(depth, K, R, t, obstacle_pts, x_range, z_range):
+    """바닥(Y=0) 위 XZ 격자 → 0 미관측, 1 바닥 보임(비어 있음), 2 장애물 점 있음.
+    [i, j] 칸 중심 = (x_range[0] + (j+0.5)·cell, z_range[0] + (i+0.5)·cell)."""
+    xs = np.arange(x_range[0], x_range[1], GRID_CELL_M) + GRID_CELL_M / 2
+    zs = np.arange(z_range[0], z_range[1], GRID_CELL_M) + GRID_CELL_M / 2
+    X, Z = np.meshgrid(xs, zs)
+    st, _ = classify_points(np.stack([X.ravel(), np.zeros(X.size), Z.ravel()], -1), depth, K, R, t)
+    grid = (st.reshape(X.shape) == VIS["observed"]).astype(np.uint8)
+    q = obstacle_pts[obstacle_pts[:, 1] <= BODY_HEIGHT_M]
+    j = np.floor((q[:, 0] - x_range[0]) / GRID_CELL_M).astype(int)
+    i = np.floor((q[:, 2] - z_range[0]) / GRID_CELL_M).astype(int)
+    keep = (i >= 0) & (i < grid.shape[0]) & (j >= 0) & (j < grid.shape[1])
+    grid[i[keep], j[keep]] = 2
+    return grid
+
+
+def infer_hidden_seats(surfaces, depth, K, R, t, label_map):
+    """같은 물체의 같은 높이 좌석 두 개 사이가 가려져 있으면 이어진 좌석으로 '추정'.
+    ponytail: 좌석이 월드 X 방향으로 늘어서 있다고 가정. 꺾인 벤치(L자)는 놓침, 필요하면 면 u축 기준으로"""
+    out, by_obj = [], {}
+    for s in surfaces:
+        if s["kind"] == "seat":
+            by_obj.setdefault(s["object_id"], []).append(s)
+    for oid, ss in by_obj.items():
+        ss = sorted(ss, key=lambda s: s["center_world"][0])
+        for a, b in zip(ss, ss[1:]):
+            ba, bb = np.array(a["boundary_world"]), np.array(b["boundary_world"])
+            x0, x1 = ba[:, 0].max(), bb[:, 0].min()
+            z0, z1 = max(ba[:, 2].min(), bb[:, 2].min()), min(ba[:, 2].max(), bb[:, 2].max())
+            dh = abs(a["center_world"][1] - b["center_world"][1])
+            if x1 - x0 < GRID_CELL_M or z1 - z0 < GRID_CELL_M or dh > SEAT_JOIN_DH_M:
+                continue
+            y = (a["center_world"][1] + b["center_world"][1]) / 2
+            X, Z = np.meshgrid(np.arange(x0, x1, GRID_CELL_M), np.arange(z0, z1, GRID_CELL_M))
+            st, pix = classify_points(np.stack([X.ravel(), np.full(X.size, y), Z.ravel()], -1), depth, K, R, t)
+            frac = {k: round(float((st == v).mean()), 3) for k, v in VIS.items()}
+            if frac["seen_past"] > INFER_MAX_SEEN_PAST:
+                continue
+            occ = label_map[pix[st == VIS["occluded"], 1], pix[st == VIS["occluded"], 0]]
+            corners = [[x0, y, z0], [x1, y, z0], [x1, y, z1], [x0, y, z1]]
+            out.append({"id": f"hidden_seat_{a['seat_id']}_{b['seat_id']}", "kind": "seat", "object_id": oid,
+                        "normal_world": [0.0, 1.0, 0.0],
+                        "center_world": np.round([(x0 + x1) / 2, y, (z0 + z1) / 2], 3).tolist(),
+                        "boundary_world": np.round(corners, 3).tolist(),
+                        "size_m": [round(float(x1 - x0), 3), round(float(z1 - z0), 3)],
+                        "evidence": "inferred", "reason": "gap_between_seats_same_object_same_height",
+                        "support": {"seat_ids": [a["seat_id"], b["seat_id"]], "height_diff_m": round(dh, 3),
+                                    "visibility": frac,
+                                    "occluded_by_object_id": int(np.bincount(occ).argmax()) if occ.size else None},
+                        "usable_for_contact": False})
+    return out
+
+
 # ---------- 모델 ----------
 
 def detect_and_segment(img, labels):
@@ -441,6 +521,7 @@ def main():
         plane, objects, label_map = build_3d(depth, K, objs, h, w)
 
     cand, seats, floor_cand, obstacles, surfaces = np.zeros((h, w), np.uint8), [], None, None, []
+    inferred, observation = [], None
     if plane is not None:
         print("[후보] 바닥·좌석 후보...")
         T = plane["cam_to_world"]
@@ -474,6 +555,28 @@ def main():
                                                "note": "objects[].id, 0 = 이름 없는 장애물"},
                                 "source_pixels": {"shape": [len(pts_w), 2], "dtype": "int32"}},
                      "note": "관측된 표면 점이며 내부 부피 아님. 점 없는 곳을 빈 공간으로 단정 금지"}
+        print("[관측] 바닥 관측 격자·가려진 좌석 추정...")
+        Rm, tv = np.array(T["R"]), np.array(T["t"])
+        x_rng, z_rng = (tuple(np.round(np.percentile(pw[..., k], [1, 99]) / GRID_CELL_M) * GRID_CELL_M)
+                        for k in (0, 2))
+        grid = observation_grid(depth, K, Rm, tv, pts_w, x_rng, z_rng)
+        Image.fromarray(grid).save(out_dir / "observation_grid.png")
+        observation = {
+            "grid_png": "observation_grid.png", "coordinate_frame": "geometry_world", "plane": "floor Y=0",
+            "cell_m": GRID_CELL_M, "x_range_m": [round(float(v), 3) for v in x_rng],
+            "z_range_m": [round(float(v), 3) for v in z_rng], "shape_rows_cols": list(grid.shape),
+            "cell_center": "[i, j] → x = x0 + (j+0.5)·cell, z = z0 + (i+0.5)·cell (i = Z 방향 행, j = X 방향 열)",
+            "values": {"0": "unobserved: 가려짐·화면 밖. 빈 공간으로 단정 금지",
+                       "1": "observed_free: 바닥이 직접 보임", "2": f"observed_occupied: 높이 {BODY_HEIGHT_M}m 이하 장애물 점 있음"},
+            "counts": {k: int((grid == v).sum()) for k, v in (("unobserved", 0), ("free", 1), ("occupied", 2))},
+            "point_rule": {"how": "월드 점 → p_cam = R.T @ (p - t) → 픽셀 u = floor(fx·x/z + cx), v = floor(fy·y/z + cy) "
+                                  "→ depth.npy[v, u]와 z 비교",
+                           "tolerance_m": f"max({VIS_TOL_M}, {VIS_TOL_REL}·z)",
+                           "states": {"observed": "|depth - z| ≤ tol (그 점이 보임)",
+                                      "occluded": "depth < z - tol (앞의 다른 물체에 가려짐, 미관측)",
+                                      "seen_past": "depth > z + tol (그 점 너머가 보임 → 그 점은 비어 있음)",
+                                      "outside": "화면 밖·카메라 뒤 (미관측)"}}}
+        inferred = infer_hidden_seats(surfaces, depth, K, Rm, tv, label_map)
     Image.fromarray(cand).save(out_dir / "candidates.png")
 
     np.save(out_dir / "depth.npy", depth)
@@ -494,7 +597,7 @@ def main():
     info = {
         "image": {"file": Path(args.image).name, "width": w, "height": h,
                   "original_size": [round(w / s), round(h / s)], "scale": round(s, 6)},
-        "schema_version": "geometry.v3",
+        "schema_version": "geometry.v4",
         "camera": {k: round(v, 3) for k, v in K.items()},
         "camera_source": camera_source(exif, K_full, full_size, s),
         "scale_evidence": scale_evidence(calib, plane),
@@ -522,6 +625,11 @@ def main():
         "surfaces_note": ("벽·등받이·좌석 평면. normal_world는 빈 공간(카메라) 쪽. boundary_world는 보이는 범위의 "
                           "사각형(u→v 순 4점)이며 가려진 쪽으로 더 이어질 수 있음. id는 placement의 surface_id로 사용"),
         "obstacles": obstacles,
+        "observation": observation,
+        "inferred_surfaces": inferred,
+        "inference_policy": {"usable_for_contact_default": False,
+                             "note": "추정 면은 관측 면(surfaces)과 별도. 회의에서 사용 정책 합의 전까지 접촉 목표로 쓰지 않음. "
+                                     "confidence 대신 support(높이 차·가림 비율·가린 물체)를 근거로 제공"},
     }
     (out_dir / "spatial_info.json").write_text(json.dumps(info, ensure_ascii=False, indent=2), encoding="utf-8")
     print(json.dumps(info, ensure_ascii=False, indent=2))
