@@ -113,6 +113,75 @@ def surface_candidates(pw):
     return cand, seats
 
 
+DET_THRESHOLD = 0.3    # 물체 탐지 점수 하한
+NMS_IOU = 0.5          # 같은 라벨 박스끼리 이 이상 겹치면 같은 물체로 보고 낮은 점수 제거
+MAX_PER_LABEL = 10     # 라벨당 최대 인스턴스 수 (masks.png가 uint8이라 전체 255개 한도)
+OBSTACLE_STRIDE_PX = 4  # 장애물 점군 샘플 간격 (768x1024 기준 약 5만 점)
+MIN_BOX_POINTS = 200   # 3D 상자를 만들 최소 보이는 픽셀 수
+BOX_PCT = (2, 98)      # 상자 가로·앞뒤 범위 백분위 (5~95는 모서리가 깎여 회전각 오차 7°, 2~98은 3° 이내)
+YAW_MIN_AREA_GAIN = 0.9  # 최소 면적이 최대 면적의 이 비율 미만이어야 회전각을 신뢰
+CAM_HEIGHT_RANGE_M = (1.0, 2.0)  # 손으로 든 폰 높이 상식 범위 (배율 이상 감지용)
+
+
+def nms(boxes, scores, iou=NMS_IOU):
+    """박스 (N,4 xyxy) → 남길 인덱스 (점수 높은 순)."""
+    keep = []
+    for i in np.argsort(-scores):
+        x0 = np.maximum(boxes[i, 0], boxes[keep, 0]); y0 = np.maximum(boxes[i, 1], boxes[keep, 1])
+        x1 = np.minimum(boxes[i, 2], boxes[keep, 2]); y1 = np.minimum(boxes[i, 3], boxes[keep, 3])
+        inter = np.clip(x1 - x0, 0, None) * np.clip(y1 - y0, 0, None)
+        area = lambda b: (b[..., 2] - b[..., 0]) * (b[..., 3] - b[..., 1])
+        if not keep or (inter / (area(boxes[i]) + area(boxes[keep]) - inter + 1e-9)).max() < iou:
+            keep.append(int(i))
+    return keep
+
+
+def fit_box(p):
+    """보이는 표면 점 (N,3 월드) → 바닥에 선 3D 상자. 회전은 Y축(수직)만.
+    ponytail: 뒷면은 안 보이므로 앞뒤 폭은 보이는 표면 범위까지만. 형상 보완 모델이 생기면 교체"""
+    y_lo, y_hi = np.percentile(p[:, 1], [2, 98])
+    xz = p[:, [0, 2]]
+    c = np.median(xz, 0)
+    # 바닥 면적이 가장 작은 회전각 (1° 간격). 주축(PCA)은 정사각형이면 방향이 임의로 나와서 사용 안 함
+    best, worst = None, 0.0
+    for deg in range(180):
+        ax = np.array([np.cos(np.radians(deg)), np.sin(np.radians(deg))])
+        perp = np.array([-ax[1], ax[0]])
+        d = (xz - c) @ np.stack([ax, perp]).T
+        (a0, a1), (b0, b1) = np.percentile(d, BOX_PCT, axis=0).T
+        worst = max(worst, (a1 - a0) * (b1 - b0))
+        if best is None or (a1 - a0) * (b1 - b0) < best[0] - 1e-9:
+            best = ((a1 - a0) * (b1 - b0), ax, perp, a0, a1, b0, b1)
+    area, ax, perp, a0, a1, b0, b1 = best
+    yaw_reliable = bool(area < YAW_MIN_AREA_GAIN * worst)  # 원형·정사각형은 각도가 바뀌어도 면적이 비슷 → 각도 의미 없음
+    on_floor = y_lo > FLOOR_TOL_M  # 아래쪽이 안 보이면 바닥까지 내려간다고 가정
+    bottom = 0.0 if on_floor else y_lo
+    corners = []
+    for a in (a0, a1):
+        for b in (b0, b1):
+            x, z = c + ax * a + perp * b
+            corners += [[x, bottom, z], [x, y_hi, z]]
+    mid = c + ax * (a0 + a1) / 2 + perp * (b0 + b1) / 2
+    return {"center_world": [round(float(mid[0]), 3), round(float(bottom + y_hi) / 2, 3), round(float(mid[1]), 3)],
+            "size_m": [round(float(a1 - a0), 3), round(float(b1 - b0), 3), round(float(y_hi - bottom), 3)],
+            "yaw_deg": round(float(np.degrees(np.arctan2(ax[1], ax[0]))), 1),
+            "yaw_def": "상자 첫 축이 월드 +X에서 +Z 쪽으로 돌아간 각",
+            "yaw_reliable": yaw_reliable,
+            "corners_world": np.round(corners, 3).tolist(),
+            "y_observed_m": [round(float(y_lo), 3), round(float(y_hi), 3)],
+            "evidence": {"top_and_visible_sides": "observed",
+                         "bottom_to_floor": "inferred" if on_floor else "observed",
+                         "back_extent": "unobserved"}}
+
+
+def obstacle_cloud(pw, label_map, floor_ids, stride=OBSTACLE_STRIDE_PX):
+    """월드 점 (H,W,3) → 바닥 위 관측 표면 점군. 같은 인덱스 = 같은 관측점."""
+    v, u = np.mgrid[0:pw.shape[0]:stride, 0:pw.shape[1]:stride]
+    p, ids = pw[v, u], label_map[v, u].astype(np.int32)
+    ok = np.isfinite(p).all(-1) & (p[..., 1] > FLOOR_TOL_M) & ~np.isin(ids, list(floor_ids))
+    return p[ok].astype(np.float32), ids[ok], np.stack([u, v], -1)[ok].astype(np.int32)
+
+
 # ---------- 모델 ----------
 
 def detect_and_segment(img, labels):
@@ -122,33 +191,32 @@ def detect_and_segment(img, labels):
     proc = AutoProcessor.from_pretrained(DET_MODEL)
     det = AutoModelForZeroShotObjectDetection.from_pretrained(DET_MODEL)
     # 라벨마다 따로 탐지: 한 문장에 묶으면 비슷한 이름끼리 경쟁해서 묻힘 (sofa가 wall에 먹힌 사례)
-    # ponytail: 라벨당 최고점 박스 1개만 사용. 같은 종류 물체가 여러 개인 장면이면 NMS + 전부 사용으로 확장
-    best = {}
+    # 같은 라벨의 박스는 전부 남기고 겹치는 것만 NMS로 제거 → 같은 종류 물체 여러 개 유지
+    found = []  # (label, box, score)
     for label in labels:
         inputs = proc(images=img, text=label + ".", return_tensors="pt")
         with torch.no_grad():
             out = det(**inputs)
         r = proc.post_process_grounded_object_detection(
-            out, inputs.input_ids, threshold=0.3, text_threshold=0.25,
+            out, inputs.input_ids, threshold=DET_THRESHOLD, text_threshold=0.25,
             target_sizes=[img.size[::-1]])[0]
-        if len(r["scores"]):
-            i = int(r["scores"].argmax())
-            best[label] = (r["boxes"][i].tolist(), float(r["scores"][i]))
-        else:
+        boxes, scores = r["boxes"].numpy(), r["scores"].numpy()
+        keep = nms(boxes, scores)[:MAX_PER_LABEL]
+        if not keep:
             print(f"  '{label}' 탐지 안 됨")
-    if not best:
+        found += [(label, boxes[i].tolist(), float(scores[i])) for i in keep]
+    if not found:
         raise SystemExit(f"탐지된 물체 없음 (labels={labels})")
 
     sp = SamProcessor.from_pretrained(SAM_MODEL)
     sam = SamModel.from_pretrained(SAM_MODEL)
-    names = list(best)
-    sin = sp(img, input_boxes=[[best[k][0] for k in names]], return_tensors="pt")
+    sin = sp(img, input_boxes=[[f[1] for f in found]], return_tensors="pt")
     with torch.no_grad():
         sout = sam(**sin, multimask_output=False)
     masks = sp.image_processor.post_process_masks(
         sout.pred_masks, sin["original_sizes"], sin["reshaped_input_sizes"])[0][:, 0].numpy()
-    return [{"label": k, "score": best[k][1], "box": best[k][0], "mask": m}
-            for k, m in zip(names, masks)]
+    return [{"label": lb, "score": sc, "box": bx, "mask": m}
+            for (lb, bx, sc), m in zip(found, masks)]
 
 
 def estimate_depth(img):
@@ -167,13 +235,13 @@ def estimate_depth(img):
 
 def build_3d(depth, K, objs, h, w):
     pts = unproject(depth, K)
-    floor = next((o for o in objs if o["label"] == FLOOR_LABEL), None)
+    floors = [o["mask"] for o in objs if o["label"] == FLOOR_LABEL]
+    fm = np.any(floors, axis=0) if floors else np.zeros((h, w), bool)  # 바닥 인스턴스 여러 개 → 합침
     plane = None
-    if floor is not None and floor["mask"].sum() > 100:
+    if fm.sum() > 100:
         # 다른 물체에 덮인 픽셀은 바닥 후보에서 제외
-        fm = floor["mask"].copy()
         for o in objs:
-            if o is not floor:
+            if o["label"] != FLOOR_LABEL:
                 fm &= ~o["mask"]
         n, d, ratio = fit_floor(pts[fm])
         R, t = floor_frame(n, d)
@@ -202,7 +270,62 @@ def build_3d(depth, K, objs, h, w):
             # 물체 높이 (실측 검증용): 상위 2% 점의 바닥 기준 높이
             info["top_height_m"] = round(float(np.percentile(pw[:, 1], 98)), 3)
         objects.append(info)
+
+    # 가려짐 순서: 카메라에서 가까운 물체가 0 (렌더 시 픽셀 단위 가림은 depth.npy와 Z 비교)
+    for rank, o in enumerate(sorted(objects, key=lambda o: o["center_3d_cam"][2])):
+        o["occlusion_layer"] = rank
+    if plane is not None:  # 3D 상자: 겹친 부분 중복 없이 보이는 픽셀만 사용
+        for o in objects:
+            vis = label_map == o["id"]
+            if o["label"] in BACKGROUND_LABELS or vis.sum() < MIN_BOX_POINTS:
+                continue
+            o["box_3d"] = fit_box(pts[vis] @ R.T + t)
     return plane, objects, label_map
+
+
+# ---------- 근거 기록 (화각·배율·좌표) ----------
+
+EXIF_ROTATION_CW = {1: 0, 3: 180, 6: 90, 8: 270}  # Orientation 태그 → 세울 때 시계방향 회전
+
+
+def camera_source(exif, K_full, full_size, s):
+    o = int(exif.get(0x0112, 1))
+    return {"intrinsics": "exif_35mm", "focal_35mm": K_full["focal_35mm"],
+            "formula": "fx = focal_35mm / 36 * 긴 변 px (세운 원본 기준) * scale",
+            "exif_orientation": o, "rotation_cw_deg": EXIF_ROTATION_CW.get(o),
+            "mirrored": o in (2, 4, 5, 7), "crop_xywh": None,
+            "original_size": list(full_size),
+            "resized_to": [round(full_size[0] * s), round(full_size[1] * s)], "scale": round(s, 6)}
+
+
+def scale_evidence(calib, plane):
+    ref = None
+    if calib:
+        label, m = (x.strip() for x in calib["ref"].split("="))
+        ref = {"label": label, "measured_m": float(m), "estimated_m": calib["before_m"],
+               "relative_error": round(calib["before_m"] / float(m) - 1, 4),
+               "depth_scale": calib["depth_scale"]}
+    sanity = None
+    if plane:
+        hgt = plane["camera_height_m"]
+        sanity = {"camera_height_m": hgt, "plausible_range_m": list(CAM_HEIGHT_RANGE_M),
+                  "ok": CAM_HEIGHT_RANGE_M[0] <= hgt <= CAM_HEIGHT_RANGE_M[1]}
+    return {"method": "metric_model+reference" if calib else "metric_model",
+            "model": DEPTH_MODEL, "calibrated": calib is not None, "reference": ref,
+            "uncertainty_m": None, "uncertainty_note": "실측 기준 1개로는 오차 범위 추정 불가",
+            "sanity": sanity}
+
+
+def coordinate_contract(plane, w, h):
+    if plane is None:
+        return {"frame": "camera", "unit": "m", "axes": ["right", "down", "forward"],
+                "handedness": "right", "image_size": [w, h]}
+    det = np.linalg.det(np.array(plane["cam_to_world"]["R"]))
+    return {"frame": "geometry_world", "unit": "m", "axes": ["right", "up", "forward"],
+            "handedness": "left" if det < 0 else "right",
+            "origin": "카메라 바로 아래 바닥", "image_size": [w, h],
+            "cam_to_world_ref": "ground_plane.cam_to_world",
+            "note": "Blender·VRM(glTF)은 오른손 좌표계 → 축 하나 반전 필요"}
 
 
 # ---------- 실행 ----------
@@ -219,6 +342,7 @@ def main():
     exif = src.getexif()
     img = ImageOps.exif_transpose(src).convert("RGB")  # 회전 먼저 (주의.md 1번)
     K_full = intrinsics_from_exif(exif, *img.size)
+    full_size = img.size
     s = WORK_LONG_SIDE / max(img.size)
     img = img.resize((round(img.width * s), round(img.height * s)), Image.LANCZOS)
     K = {k: (v * s if k in ("fx", "fy", "cx", "cy") else v) for k, v in K_full.items()}
@@ -228,7 +352,9 @@ def main():
 
     print("[Step 1] 마스크 추출...")
     objs = detect_and_segment(img, labels)
-    objs.sort(key=lambda o: -o["mask"].sum())
+    # 칠하는 순서: 배경(벽·바닥) 먼저, 그 위에 물체. 같은 그룹은 넓은 것부터 (좁은 것이 위에 남음)
+    # → 낮은 점수의 '벽' 박스가 등받이를 덮어쓰는 문제 방지
+    objs = sorted(objs, key=lambda o: (o["label"] not in BACKGROUND_LABELS, -o["mask"].sum()))[:255]
     print("[Step 2] 깊이 추정...")
     depth = estimate_depth(img)
     print("[Step 3] 3D 변환 + 바닥면...")
@@ -246,7 +372,7 @@ def main():
         depth = depth * k  # 깊이 배율만 틀린 경우 모든 3D 값이 같은 비율로 바뀜
         plane, objects, label_map = build_3d(depth, K, objs, h, w)
 
-    cand, seats, floor_cand = np.zeros((h, w), np.uint8), [], None
+    cand, seats, floor_cand, obstacles = np.zeros((h, w), np.uint8), [], None, None
     if plane is not None:
         print("[후보] 바닥·좌석 후보...")
         T = plane["cam_to_world"]
@@ -254,7 +380,8 @@ def main():
         cand, seats = surface_candidates(pw)
         for st in seats:  # 어느 사물 위인지
             ids, cnt = np.unique(label_map[cand == st["id"]], return_counts=True)
-            top = ids[cnt.argmax()]
+            top = int(ids[cnt.argmax()])
+            st["object_id"] = top or None
             st["on_object"] = next((o["label"] for o in objects if o["id"] == top), None)
         for st in [st for st in seats if st["on_object"] in BACKGROUND_LABELS | {None}]:
             cand[cand == st["id"]] = 0
@@ -263,6 +390,20 @@ def main():
         floor_cand = {"id": 1, "pixel_area": int(fm.sum()),
                       "x_range_m": np.percentile(pw[fm][:, 0], [5, 95]).round(2).tolist() if fm.any() else None,
                       "z_range_m": np.percentile(pw[fm][:, 2], [5, 95]).round(2).tolist() if fm.any() else None}
+        floor_ids = {o["id"] for o in objects if o["label"] == FLOOR_LABEL}
+        pts_w, obj_ids, pix = obstacle_cloud(pw, label_map, floor_ids)
+        np.savez_compressed(out_dir / "obstacles.npz", points_world=pts_w,
+                            object_ids=obj_ids, source_pixels=pix)
+        obstacles = {"file": "obstacles.npz", "representation": "point_cloud",
+                     "coordinate_frame": "geometry_world", "unit": "m",
+                     "source_image": "image.jpg", "source_image_size": [w, h], "pixel_order": "uv",
+                     "count": int(len(pts_w)), "sample_stride_px": OBSTACLE_STRIDE_PX,
+                     "excludes": [f"높이 {FLOOR_TOL_M}m 이하(바닥·바닥 아래)", "floor 라벨"],
+                     "arrays": {"points_world": {"shape": [len(pts_w), 3], "dtype": "float32"},
+                                "object_ids": {"shape": [len(pts_w)], "dtype": "int32",
+                                               "note": "objects[].id, 0 = 이름 없는 장애물"},
+                                "source_pixels": {"shape": [len(pts_w), 2], "dtype": "int32"}},
+                     "note": "관측된 표면 점이며 내부 부피 아님. 점 없는 곳을 빈 공간으로 단정 금지"}
     Image.fromarray(cand).save(out_dir / "candidates.png")
 
     np.save(out_dir / "depth.npy", depth)
@@ -283,7 +424,11 @@ def main():
     info = {
         "image": {"file": Path(args.image).name, "width": w, "height": h,
                   "original_size": [round(w / s), round(h / s)], "scale": round(s, 6)},
+        "schema_version": "geometry.v2",
         "camera": {k: round(v, 3) for k, v in K.items()},
+        "camera_source": camera_source(exif, K_full, full_size, s),
+        "scale_evidence": scale_evidence(calib, plane),
+        "coordinate_contract": coordinate_contract(plane, w, h),
         "depth": {"kind": "metric",
                   "kind_note": ("미터 단위 절대 거리 (상대 깊이 아님). 실측값으로 배율 보정됨" if calib else
                                 "미터 단위 절대 거리 (상대 깊이 아님). AI 추정값 그대로, 실측 보정 안 됨"),
@@ -303,6 +448,7 @@ def main():
             "floor": floor_cand,
             "seats": seats,
         },
+        "obstacles": obstacles,
     }
     (out_dir / "spatial_info.json").write_text(json.dumps(info, ensure_ascii=False, indent=2), encoding="utf-8")
     print(json.dumps(info, ensure_ascii=False, indent=2))

@@ -45,4 +45,39 @@ cand, seats = surface_candidates(np.stack([xs, ys, zs], -1))
 assert (cand[5:20, 5:95] == 1).all(), "바닥 후보 누락"         # 상자 경계 ±평균범위는 제외하고 확인
 assert len(seats) == 1 and abs(seats[0]["height_m"] - 0.45) < 1e-6, seats
 assert (cand[40:60, 40:60] == seats[0]["id"]).all(), "좌석 후보 누락"
+
+# 같은 라벨 복수 인스턴스: 겹친 박스만 제거, 떨어진 두 소파는 둘 다 유지
+from pipeline import nms, fit_box, obstacle_cloud, coordinate_contract
+bx = np.array([[0, 0, 10, 10], [1, 1, 10, 10], [50, 50, 60, 60]], float)
+assert nms(bx, np.array([0.9, 0.8, 0.7])) == [0, 2]
+
+# 3D 상자: 30° 돌아간 1.2x0.5m 상자의 윗면(높이 0.45)과 옆면 일부만 보임 → 바닥까지 추정
+a = np.radians(30)
+ax, pp = np.array([np.cos(a), np.sin(a)]), np.array([-np.sin(a), np.cos(a)])
+s1, s2 = rng.uniform(-0.6, 0.6, 4000), rng.uniform(-0.25, 0.25, 4000)
+xz = np.array([1.0, 2.0]) + np.outer(s1, ax) + np.outer(s2, pp)
+top = np.c_[xz[:, 0], np.full(4000, 0.45), xz[:, 1]]
+side = top.copy(); side[:, 1] = rng.uniform(0.2, 0.45, 4000)
+b = fit_box(np.r_[top, side])
+assert abs(b["yaw_deg"] - 30) < 3, b["yaw_deg"]  # 최소 면적 탐색은 면적이 최소 근처에서 평평해 ±2° 정도 흔들림
+assert abs(b["size_m"][0] - 1.2) < 0.15 and abs(b["size_m"][1] - 0.5) < 0.1, b["size_m"]
+assert abs(b["size_m"][2] - 0.45) < 0.02 and b["evidence"]["bottom_to_floor"] == "inferred", b
+assert np.allclose(np.mean(b["corners_world"], 0)[[0, 2]], [1.0, 2.0], atol=0.05)
+assert b["yaw_reliable"]
+r_, th = 0.4 * np.sqrt(rng.uniform(0, 1, 4000)), rng.uniform(0, 2 * np.pi, 4000)  # 원형 상판 → 회전각 의미 없음
+assert not fit_box(np.c_[r_ * np.cos(th), np.full(4000, 0.8), r_ * np.sin(th)])["yaw_reliable"]
+sq = rng.uniform(-0.4, 0.4, (4000, 2))  # 정사각형은 90° 단위로 각도가 정해짐
+bs = fit_box(np.c_[sq[:, 0], np.full(4000, 0.8), sq[:, 1]])
+assert bs["yaw_reliable"] and min(bs["yaw_deg"] % 90, 90 - bs["yaw_deg"] % 90) <= 4, bs["yaw_deg"]
+
+# 장애물 점군: 바닥 높이 이하·floor 라벨 제외, 세 배열 길이 같고 픽셀이 원래 위치를 가리킴
+pw = np.zeros((8, 8, 3)); pw[..., 1] = 0.5; pw[:4, :, 1] = 0.0
+lab = np.full((8, 8), 3, np.uint8); lab[:, 6:] = 1
+pts, ids, pix = obstacle_cloud(pw, lab, floor_ids={1}, stride=2)
+assert len(pts) == len(ids) == len(pix) == 6, len(pts)
+assert (ids == 3).all() and (pts[:, 1] == 0.5).all()
+assert (pw[pix[:, 1], pix[:, 0], 1] == pts[:, 1]).all()
+
+# 좌표계 손잡이: 지금 floor_frame은 왼손 좌표계
+assert coordinate_contract({"cam_to_world": {"R": R.tolist()}}, 8, 8)["handedness"] == "left"
 print("geometry OK", round(d, 4), round(ratio, 3))
